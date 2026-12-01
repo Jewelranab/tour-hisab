@@ -4,7 +4,11 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import Link from 'next/link'
 import { useRouter } from 'next/navigation'
 import { createClient } from '@/lib/supabase/client'
-import { calculateTourSummary } from '@/lib/settlement'
+import {
+  buildWeightedSplits,
+  calculateTourSummary,
+  getMemberPartySize,
+} from '@/lib/settlement'
 import {
   EXPENSE_CATEGORIES,
   formatDate,
@@ -64,6 +68,14 @@ export function TourDashboardClient({
   const [deletingId, setDeletingId] = useState<string | null>(null)
   const [expandedExpenseId, setExpandedExpenseId] = useState<string | null>(null)
 
+  // Companion / Party size modal state
+  const [editingMember, setEditingMember] = useState<TourMember | null>(null)
+  const [extraCompanions, setExtraCompanions] = useState(0)
+  const [companionNamesInput, setCompanionNamesInput] = useState('')
+  const [recalcExisting, setRecalcExisting] = useState(true)
+  const [savingCompanions, setSavingCompanions] = useState(false)
+  const [companionError, setCompanionError] = useState<string | null>(null)
+
   const [searchQuery, setSearchQuery] = useState('')
   const [filterCategory, setFilterCategory] = useState<'all' | ExpenseCategory>('all')
 
@@ -98,7 +110,7 @@ export function TourDashboardClient({
       supabase.from('tours').select('*').eq('id', tour.id).single(),
       supabase
         .from('tour_members')
-        .select('id, tour_id, user_id, role, joined_at, profile:profiles(*)')
+        .select('id, tour_id, user_id, role, party_size, companion_names, joined_at, profile:profiles(*)')
         .eq('tour_id', tour.id)
         .order('joined_at', { ascending: true }),
       supabase
@@ -131,6 +143,8 @@ export function TourDashboardClient({
             tour_id: row.tour_id,
             user_id: row.user_id,
             role: row.role as 'admin' | 'member',
+            party_size: Math.max(1, Number(row.party_size) || 1),
+            companion_names: row.companion_names ?? null,
             joined_at: row.joined_at,
             profile: prof as Profile,
           }
@@ -211,6 +225,95 @@ export function TourDashboardClient({
       supabase.removeChannel(channel)
     }
   }, [tour.id, reloadTourData])
+
+  function openCompanionModal(member: TourMember) {
+    setEditingMember(member)
+    setExtraCompanions(Math.max(0, getMemberPartySize(member) - 1))
+    setCompanionNamesInput(member.companion_names ?? '')
+    setRecalcExisting(true)
+    setCompanionError(null)
+  }
+
+  async function handleSaveCompanions(e: React.FormEvent) {
+    e.preventDefault()
+    if (!editingMember) return
+
+    const newPartySize = Math.max(1, Math.min(50, 1 + Math.max(0, Math.floor(extraCompanions))))
+    setSavingCompanions(true)
+    setCompanionError(null)
+
+    try {
+      const supabase = createClient()
+      const { error: updErr } = await supabase
+        .from('tour_members')
+        .update({
+          party_size: newPartySize,
+          companion_names: companionNamesInput.trim() || null,
+        })
+        .eq('id', editingMember.id)
+
+      if (updErr) {
+        setCompanionError(
+          updErr.message ||
+            t('Could not update companions.', 'সাথীর তথ্য আপডেট করতে সমস্যা হয়েছে।')
+        )
+        return
+      }
+
+      // Recalculate existing equal_all & selected expense splits using updated headcount weights
+      if (recalcExisting && expenses.length > 0) {
+        const updatedMembers = members.map((m) =>
+          m.id === editingMember.id ? { ...m, party_size: newPartySize } : m
+        )
+        const weightByUser = new Map<string, number>()
+        for (const m of updatedMembers) {
+          weightByUser.set(m.user_id, getMemberPartySize(m))
+        }
+
+        const expensesToRecalc = expenses.filter(
+          (exp) => exp.split_type === 'equal_all' || exp.split_type === 'selected'
+        )
+
+        for (const exp of expensesToRecalc) {
+          const participantIds =
+            exp.split_type === 'equal_all'
+              ? updatedMembers.map((m) => m.user_id)
+              : exp.splits.length > 0
+                ? exp.splits.map((s) => s.member_id)
+                : updatedMembers.map((m) => m.user_id)
+
+          const newSplits = buildWeightedSplits(
+            exp.amount,
+            participantIds.map((uid) => ({
+              member_id: uid,
+              weight: weightByUser.get(uid) ?? 1,
+            }))
+          )
+
+          await supabase.from('expense_splits').delete().eq('expense_id', exp.id)
+          if (newSplits.length > 0) {
+            await supabase.from('expense_splits').insert(
+              newSplits.map((s) => ({
+                expense_id: exp.id,
+                tour_id: tour.id,
+                member_id: s.member_id,
+                share_amount: s.share_amount,
+              }))
+            )
+          }
+        }
+      }
+
+      setEditingMember(null)
+      await reloadTourData()
+    } catch {
+      setCompanionError(
+        t('Could not save changes.', 'পরিবর্তন সেভ করতে সমস্যা হয়েছে।')
+      )
+    } finally {
+      setSavingCompanions(false)
+    }
+  }
 
   async function handleLogout() {
     const supabase = createClient()
@@ -381,6 +484,11 @@ export function TourDashboardClient({
     return 'bg-light-surface-container-high text-light-on-surface'
   }
 
+  const headcountBadge =
+    summary.totalHeadcount !== members.length
+      ? `${formatNumber(summary.totalHeadcount, lang)} ${t('people', 'জন')} (${formatNumber(members.length, lang)} ${t('groups', 'গ্রুপ')})`
+      : `${formatNumber(summary.totalHeadcount, lang)} ${t('people', 'জন')}`
+
   return (
     <div className="min-h-screen flex bg-light-surface pb-20 lg:pb-0">
       {/* Persistent Left Sidebar */}
@@ -422,8 +530,8 @@ export function TourDashboardClient({
               {tour.title}
             </p>
             <span className="font-mono text-[13px] font-medium text-light-primary">
-              {tour.invite_code} • {formatNumber(members.length, lang)}{' '}
-              {t('members', 'জন')}
+              {tour.invite_code} • {formatNumber(summary.totalHeadcount, lang)}{' '}
+              {t('people', 'জন')}
             </span>
           </div>
 
@@ -556,8 +664,8 @@ export function TourDashboardClient({
                 {tour.title}
               </span>
               <span className="text-[11px] text-light-on-surface-variant truncate">
-                {tour.invite_code} • {formatNumber(members.length, lang)}{' '}
-                {t('members', 'জন সদস্য')}
+                {tour.invite_code} • {formatNumber(summary.totalHeadcount, lang)}{' '}
+                {t('people', 'জন')}
               </span>
             </div>
           </div>
@@ -652,7 +760,7 @@ export function TourDashboardClient({
                     {t('Total Tour Spend', 'মোট ট্যুর খরচ')}
                   </span>
                   <span className="px-2.5 py-0.5 rounded-full bg-light-primary-container text-light-on-primary-container text-[11px] font-medium">
-                    {t('Shared View', 'সবার জন্য উন্মুক্ত')}
+                    {formatNumber(summary.totalHeadcount, lang)} {t('people', 'জন')}
                   </span>
                 </div>
                 <p className="text-[28px] leading-[36px] font-bold tabular-nums">
@@ -661,7 +769,7 @@ export function TourDashboardClient({
                 <div className="pt-3 border-t border-light-on-primary/20 grid grid-cols-2 gap-4">
                   <div className="flex flex-col">
                     <span className="text-[11px] text-light-on-primary-container">
-                      {t('Avg per person', 'জনপ্রতি গড় খরচ')}
+                      {t('Per person', 'জনপ্রতি গড় খরচ')}
                     </span>
                     <span className="text-[16px] font-semibold tabular-nums">
                       {formatTaka(summary.perPersonAverage, false, lang)}
@@ -669,7 +777,10 @@ export function TourDashboardClient({
                   </div>
                   <div className="flex flex-col text-right">
                     <span className="text-[11px] text-light-on-primary-container">
-                      {t('You', 'আপনি')} ({currentProfile.full_name.split(' ')[0]}){' '}
+                      {t('You', 'আপনি')}
+                      {myBalance && myBalance.partySize > 1
+                        ? ` (${formatNumber(myBalance.partySize, lang)})`
+                        : ''}{' '}
                       {!myBalance || Math.abs(myBalance.currentBalance) < 0.5
                         ? t('settled', 'সমান')
                         : myBalance.currentBalance > 0
@@ -714,7 +825,7 @@ export function TourDashboardClient({
                 <article className="h-full bg-light-surface-container-lowest border border-light-outline-variant/60 rounded-xl p-6 flex flex-col justify-between gap-2">
                   <header className="flex items-center justify-between gap-2">
                     <h2 className="text-[14px] font-semibold text-light-on-surface-variant">
-                      {t('Average Per Person', 'জনপ্রতি গড় ভাগ')}
+                      {t('Per-Person Cost', 'জনপ্রতি গড় খরচ')}
                     </h2>
                     <span className="material-symbols-outlined text-[20px] text-light-tertiary" aria-hidden="true">
                       group
@@ -725,8 +836,7 @@ export function TourDashboardClient({
                       {formatTaka(summary.perPersonAverage, false, lang)}
                     </p>
                     <p className="text-[14px] text-light-on-surface-variant tabular-nums">
-                      {formatNumber(members.length, lang)} {t('members', 'জন সদস্য')} •{' '}
-                      {t('Fund cash', 'ফান্ড ক্যাশ')}{' '}
+                      {headcountBadge} • {t('Fund cash', 'ফান্ড ক্যাশ')}{' '}
                       {formatTaka(summary.remainingFundCash, false, lang)}
                     </p>
                   </div>
@@ -735,7 +845,10 @@ export function TourDashboardClient({
                 <article className="h-full bg-light-surface-container-lowest border border-light-outline-variant/60 rounded-xl p-6 flex flex-col justify-between gap-2">
                   <header className="flex items-center justify-between gap-2">
                     <h2 className="text-[14px] font-semibold text-light-on-surface-variant truncate">
-                      {currentProfile.full_name} {t('(You)', '(আপনি)')}
+                      {currentProfile.full_name}
+                      {myBalance && myBalance.partySize > 1
+                        ? ` (${formatNumber(myBalance.partySize, lang)} ${t('people', 'জন')})`
+                        : ` ${t('(You)', '(আপনি)')}`}
                     </h2>
                     {!myBalance || Math.abs(myBalance.currentBalance) < 0.5 ? (
                       <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-light-surface-container text-light-on-surface-variant text-[12px] font-semibold shrink-0">
@@ -786,42 +899,42 @@ export function TourDashboardClient({
 
               {/* Member Settlement Table */}
               <section className="flex flex-col gap-3 lg:gap-4">
-                <div className="flex items-center justify-between gap-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
                   <div className="flex flex-col min-w-0">
                     <h2 className="text-[16px] lg:text-[20px] font-semibold text-light-on-surface">
-                      {t('Member-wise Balances & Settlement', 'সদস্য ভিত্তিক চূড়ান্ত হিসাব')}
+                      {t('Member-wise Balances & Group Headcount', 'সদস্য ও সাথীভিত্তিক চূড়ান্ত হিসাব')}
                     </h2>
                     <p className="hidden sm:block text-[14px] text-light-on-surface-variant">
                       {t(
-                        'Deposits, personal expenses, fair share, and who is owed or owes money',
-                        'কে কত জমা দিয়েছে, খরচ করেছে এবং কার কত পাওনা বা বাকি'
+                        'Add accompanying family/guests under any member — deposits & expenses calculate together automatically',
+                        'যেকোনো মেম্বারের সাথে থাকা সাথী/পরিবার যুক্ত করুন — জমা ও খরচ একসাথে স্বয়ংক্রিয়ভাবে হিসাব হবে'
                       )}
                     </p>
                   </div>
                   <span className="inline-flex items-center justify-center px-3.5 py-1 rounded-full bg-light-secondary-container text-light-on-secondary-container text-[12px] font-semibold tabular-nums shrink-0">
-                    {formatNumber(members.length, lang)} {t('members', 'জন')}
+                    {headcountBadge}
                   </span>
                 </div>
 
                 {/* Desktop Table */}
                 <div className="hidden md:block w-full overflow-x-auto bg-light-surface-container-lowest border border-light-outline-variant/60 rounded-xl">
-                  <table className="w-full min-w-[720px] text-left border-collapse">
+                  <table className="w-full min-w-[760px] text-left border-collapse">
                     <thead>
                       <tr className="border-b border-light-outline-variant/60 bg-light-surface-container-low">
                         <th scope="col" className="px-6 py-3 text-[12px] font-semibold text-light-on-surface-variant">
-                          {t('Member', 'সদস্য')}
+                          {t('Member & Companions', 'সদস্য ও সাথী')}
                         </th>
-                        <th scope="col" className="px-5 py-3 text-[12px] font-semibold text-light-on-surface-variant text-right">
+                        <th scope="col" className="px-4 py-3 text-[12px] font-semibold text-light-on-surface-variant text-right">
                           {t('Deposited', 'জমা দিয়েছে')}
                         </th>
-                        <th scope="col" className="px-5 py-3 text-[12px] font-semibold text-light-on-surface-variant text-right">
-                          {t('Paid Out of Pocket', 'নিজ হাতে খরচ')}
+                        <th scope="col" className="px-4 py-3 text-[12px] font-semibold text-light-on-surface-variant text-right">
+                          {t('Out of Pocket', 'নিজ হাতে খরচ')}
                         </th>
-                        <th scope="col" className="px-5 py-3 text-[12px] font-semibold text-light-on-surface-variant text-right">
-                          {t('Total Contributed', 'মোট অবদান')}
+                        <th scope="col" className="px-4 py-3 text-[12px] font-semibold text-light-on-surface-variant text-right">
+                          {t('Total Paid', 'মোট অবদান')}
                         </th>
-                        <th scope="col" className="px-5 py-3 text-[12px] font-semibold text-light-on-surface-variant text-right">
-                          {t('Own Share', 'নিজের ভাগ')}
+                        <th scope="col" className="px-4 py-3 text-[12px] font-semibold text-light-on-surface-variant text-right">
+                          {t('Group Share', 'মোট ভাগ')}
                         </th>
                         <th scope="col" className="px-6 py-3 text-[12px] font-semibold text-light-on-surface-variant text-right">
                           {t('Status (Receivable / Due)', 'অবস্থা (পাওনা / বাকি)')}
@@ -833,6 +946,8 @@ export function TourDashboardClient({
                         const isSelf = mb.userId === currentUserId
                         const isSettled = Math.abs(mb.currentBalance) < 0.5
                         const isCreditor = mb.currentBalance >= 0.5
+                        const memberObj = memberMap.get(mb.userId)
+                        const canEditGuests = Boolean(memberObj && (isAdmin || isSelf))
 
                         return (
                           <tr
@@ -849,17 +964,49 @@ export function TourDashboardClient({
                                 >
                                   {getInitials(mb.profile.full_name)}
                                 </div>
-                                <span className="text-[14px] text-light-on-surface font-medium">
-                                  {mb.profile.full_name}
-                                  {isSelf ? t(' (You)', ' (আপনি)') : ''}
-                                </span>
+                                <div className="flex flex-col min-w-0">
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <span className="text-[14px] text-light-on-surface font-medium">
+                                      {mb.profile.full_name}
+                                      {isSelf ? t(' (You)', ' (আপনি)') : ''}
+                                    </span>
+                                    <span className="inline-flex items-center gap-0.5 text-[11px] font-semibold px-2 py-0.5 rounded-full bg-light-surface-container text-light-on-surface-variant tabular-nums">
+                                      {formatNumber(mb.partySize, lang)}{' '}
+                                      {mb.partySize > 1
+                                        ? t('people', 'জন')
+                                        : t('person', 'জন')}
+                                    </span>
+                                    {canEditGuests && memberObj && (
+                                      <button
+                                        type="button"
+                                        onClick={() => openCompanionModal(memberObj)}
+                                        className="no-print inline-flex items-center gap-0.5 text-[11px] font-semibold text-light-primary hover:underline px-1.5 py-0.5 rounded hover:bg-light-secondary-container/50 cursor-pointer"
+                                        title={t('Add or edit companions', 'সাথী যোগ বা পরিবর্তন করুন')}
+                                      >
+                                        <span className="material-symbols-outlined text-[14px]" aria-hidden="true">
+                                          group_add
+                                        </span>
+                                        <span>
+                                          {mb.partySize > 1
+                                            ? t('Edit', 'এডিট')
+                                            : t('+ Guests', '+ সাথী')}
+                                        </span>
+                                      </button>
+                                    )}
+                                  </div>
+                                  {mb.companionNames && (
+                                    <span className="text-[11px] text-light-on-surface-variant">
+                                      {t('With:', 'সাথী:')} {mb.companionNames}
+                                    </span>
+                                  )}
+                                </div>
                               </div>
                             </td>
-                            <td className="px-5 py-4 text-right text-[14px] text-light-on-surface tabular-nums">
+                            <td className="px-4 py-4 text-right text-[14px] text-light-on-surface tabular-nums">
                               {formatTaka(mb.totalDeposited, false, lang)}
                             </td>
                             <td
-                              className={`px-5 py-4 text-right text-[14px] tabular-nums ${
+                              className={`px-4 py-4 text-right text-[14px] tabular-nums ${
                                 mb.totalPersonalPaid > 0
                                   ? 'text-light-on-surface'
                                   : 'text-light-on-surface-variant'
@@ -867,10 +1014,10 @@ export function TourDashboardClient({
                             >
                               {formatTaka(mb.totalPersonalPaid, false, lang)}
                             </td>
-                            <td className="px-5 py-4 text-right text-[14px] font-semibold text-light-on-surface tabular-nums">
+                            <td className="px-4 py-4 text-right text-[14px] font-semibold text-light-on-surface tabular-nums">
                               {formatTaka(mb.totalContributed, false, lang)}
                             </td>
-                            <td className="px-5 py-4 text-right text-[14px] text-light-on-surface-variant tabular-nums">
+                            <td className="px-4 py-4 text-right text-[14px] text-light-on-surface-variant tabular-nums">
                               {formatTaka(mb.totalShare, false, lang)}
                             </td>
                             <td className="px-6 py-4 text-right tabular-nums">
@@ -912,47 +1059,83 @@ export function TourDashboardClient({
                     const isSelf = mb.userId === currentUserId
                     const isSettled = Math.abs(mb.currentBalance) < 0.5
                     const isCreditor = mb.currentBalance >= 0.5
+                    const memberObj = memberMap.get(mb.userId)
+                    const canEditGuests = Boolean(memberObj && (isAdmin || isSelf))
 
                     return (
                       <div
                         key={mb.userId}
-                        className="bg-light-surface-container-lowest border border-light-outline-variant/60 rounded-xl p-4 flex items-center justify-between gap-2"
+                        className="bg-light-surface-container-lowest border border-light-outline-variant/60 rounded-xl p-4 flex flex-col gap-2.5"
                       >
-                        <div className="flex items-center gap-2.5 min-w-0">
-                          <div
-                            className={`w-9 h-9 rounded-full flex items-center justify-center shrink-0 text-[12px] font-semibold ${avatarStyleForBalance(
-                              mb.currentBalance,
-                              isSelf
-                            )}`}
-                          >
-                            {getInitials(mb.profile.full_name)}
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <div
+                              className={`w-9 h-9 rounded-full flex items-center justify-center shrink-0 text-[12px] font-semibold ${avatarStyleForBalance(
+                                mb.currentBalance,
+                                isSelf
+                              )}`}
+                            >
+                              {getInitials(mb.profile.full_name)}
+                            </div>
+                            <div className="flex flex-col min-w-0">
+                              <div className="flex items-center gap-1.5">
+                                <span className="text-[14px] font-semibold text-light-on-surface truncate">
+                                  {mb.profile.full_name}
+                                  {isSelf ? t(' (You)', ' (আপনি)') : ''}
+                                </span>
+                                <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded-full bg-light-surface-container text-light-on-surface-variant shrink-0">
+                                  {formatNumber(mb.partySize, lang)} {t('p', 'জন')}
+                                </span>
+                              </div>
+                              <span className="text-[11px] text-light-on-surface-variant tabular-nums">
+                                {t('Deposit', 'জমা')}{' '}
+                                {formatTaka(mb.totalDeposited, false, lang)} •{' '}
+                                {t('Share', 'ভাগ')}{' '}
+                                {formatTaka(mb.totalShare, false, lang)}
+                              </span>
+                            </div>
                           </div>
-                          <div className="flex flex-col min-w-0">
-                            <span className="text-[14px] font-semibold text-light-on-surface truncate">
-                              {mb.profile.full_name}
-                              {isSelf ? t(' (You)', ' (আপনি)') : ''}
+
+                          {isSettled ? (
+                            <span className="inline-flex items-center px-2.5 py-1 rounded-full bg-light-surface-container text-light-on-surface-variant text-[12px] font-semibold shrink-0 tabular-nums">
+                              {t('Settled', 'পরিশোধিত')} {formatTaka(0, false, lang)}
                             </span>
-                            <span className="text-[11px] text-light-on-surface-variant tabular-nums">
-                              {t('Deposit', 'জমা')}{' '}
-                              {formatTaka(mb.totalDeposited, false, lang)} •{' '}
-                              {t('Spent', 'খরচ')}{' '}
-                              {formatTaka(mb.totalPersonalPaid, false, lang)}
+                          ) : isCreditor ? (
+                            <span className="inline-flex items-center px-2.5 py-1 rounded-full bg-success-container text-on-success-container text-[12px] font-semibold shrink-0 tabular-nums">
+                              {t('Gets', 'পাওনা')} {formatTaka(mb.currentBalance, true, lang)}
                             </span>
-                          </div>
+                          ) : (
+                            <span className="inline-flex items-center px-2.5 py-1 rounded-full bg-light-error-container text-light-on-error-container text-[12px] font-semibold shrink-0 tabular-nums">
+                              {t('Due', 'বাকি')} {formatTaka(mb.currentBalance, true, lang)}
+                            </span>
+                          )}
                         </div>
 
-                        {isSettled ? (
-                          <span className="inline-flex items-center px-2.5 py-1 rounded-full bg-light-surface-container text-light-on-surface-variant text-[12px] font-semibold shrink-0 tabular-nums">
-                            {t('Settled', 'পরিশোধিত')} {formatTaka(0, false, lang)}
-                          </span>
-                        ) : isCreditor ? (
-                          <span className="inline-flex items-center px-2.5 py-1 rounded-full bg-success-container text-on-success-container text-[12px] font-semibold shrink-0 tabular-nums">
-                            {t('Gets', 'পাওনা')} {formatTaka(mb.currentBalance, true, lang)}
-                          </span>
-                        ) : (
-                          <span className="inline-flex items-center px-2.5 py-1 rounded-full bg-light-error-container text-light-on-error-container text-[12px] font-semibold shrink-0 tabular-nums">
-                            {t('Due', 'বাকি')} {formatTaka(mb.currentBalance, true, lang)}
-                          </span>
+                        {(mb.companionNames || canEditGuests) && (
+                          <div className="flex items-center justify-between gap-2 pt-2 border-t border-light-outline-variant/30 text-[11px]">
+                            <span className="text-light-on-surface-variant truncate">
+                              {mb.companionNames
+                                ? `${t('With:', 'সাথী:')} ${mb.companionNames}`
+                                : t(
+                                    `${formatNumber(mb.partySize, lang)} member in group`,
+                                    `এই একাউন্টে মোট ${formatNumber(mb.partySize, lang)} জন`
+                                  )}
+                            </span>
+                            {canEditGuests && memberObj && (
+                              <button
+                                type="button"
+                                onClick={() => openCompanionModal(memberObj)}
+                                className="no-print inline-flex items-center gap-1 font-semibold text-light-primary shrink-0 cursor-pointer"
+                              >
+                                <span className="material-symbols-outlined text-[15px]" aria-hidden="true">
+                                  group_add
+                                </span>
+                                {mb.partySize > 1
+                                  ? t('Edit Guests', 'সাথী এডিট')
+                                  : t('Add Guests', 'সাথী যোগ করুন')}
+                              </button>
+                            )}
+                          </div>
                         )}
                       </div>
                     )
@@ -1429,6 +1612,151 @@ export function TourDashboardClient({
           )}
         </main>
       </div>
+
+      {/* Manage Member Companions / Party Size Modal */}
+      {editingMember && (
+        <div className="fixed inset-0 z-50 bg-light-on-surface/40 flex items-center justify-center p-4">
+          <div className="bg-light-surface-container-lowest rounded-2xl w-full max-w-md border border-light-outline-variant/70 overflow-hidden">
+            <div className="px-6 py-4 border-b border-light-outline-variant/50 flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <span className="material-symbols-outlined text-[22px] text-light-primary" aria-hidden="true">
+                  group_add
+                </span>
+                <h3 className="text-[17px] font-semibold text-light-on-surface">
+                  {t('Companions & Group Size', 'মেম্বারের সাথী ও জনসংখ্যা')}
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditingMember(null)}
+                className="p-1.5 rounded-lg text-light-outline hover:bg-light-surface-container-low cursor-pointer"
+              >
+                <span className="material-symbols-outlined text-[20px]" aria-hidden="true">
+                  close
+                </span>
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveCompanions} className="p-6 flex flex-col gap-4">
+              <div className="rounded-xl bg-light-surface-container-low p-3.5 flex items-center justify-between gap-2">
+                <div>
+                  <p className="text-[14px] font-semibold text-light-on-surface">
+                    {editingMember.profile.full_name}
+                  </p>
+                  <p className="text-[12px] text-light-on-surface-variant">
+                    {t(
+                      'Deposits & expenses for this group stay under this account',
+                      'এই সাথীদের জমা ও খরচ এই একাউন্টেই একসাথে হিসাব হবে'
+                    )}
+                  </p>
+                </div>
+              </div>
+
+              {companionError && (
+                <div className="rounded-lg bg-light-error-container text-light-on-error-container px-4 py-2.5 text-[13px]">
+                  {companionError}
+                </div>
+              )}
+
+              {/* Extra Companions Stepper */}
+              <div className="flex flex-col gap-1.5">
+                <span className="text-[12px] font-semibold text-light-on-surface">
+                  {t('Extra People Coming With Member', 'উক্ত মেম্বারের সাথে অতিরিক্ত সদস্য সংখ্যা')}
+                </span>
+                <div className="flex items-center justify-between gap-3 bg-light-surface-container-low rounded-xl p-3 border border-light-outline-variant/50">
+                  <button
+                    type="button"
+                    onClick={() => setExtraCompanions((n) => Math.max(0, n - 1))}
+                    className="w-10 h-10 rounded-lg bg-light-surface-container-lowest border border-light-outline-variant text-light-on-surface hover:bg-light-surface-container flex items-center justify-center cursor-pointer"
+                    aria-label="Decrease"
+                  >
+                    <span className="material-symbols-outlined text-[20px]" aria-hidden="true">
+                      remove
+                    </span>
+                  </button>
+
+                  <div className="text-center">
+                    <p className="text-[22px] font-bold text-light-primary tabular-nums leading-none">
+                      +{formatNumber(extraCompanions, lang)}
+                    </p>
+                    <p className="text-[11px] text-light-on-surface-variant mt-1">
+                      {t(
+                        `Total: ${formatNumber(1 + extraCompanions, lang)} people (1 self + ${formatNumber(extraCompanions, lang)} extra)`,
+                        `মোট: ${formatNumber(1 + extraCompanions, lang)} জন (নিজে ১ + সাথী ${formatNumber(extraCompanions, lang)})`
+                      )}
+                    </p>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => setExtraCompanions((n) => Math.min(49, n + 1))}
+                    className="w-10 h-10 rounded-lg bg-light-primary text-light-on-primary hover:bg-light-primary-container flex items-center justify-center cursor-pointer"
+                    aria-label="Increase"
+                  >
+                    <span className="material-symbols-outlined text-[20px]" aria-hidden="true">
+                      add
+                    </span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Companion Names */}
+              <label className="flex flex-col gap-1">
+                <span className="text-[12px] font-semibold text-light-on-surface">
+                  {t('Companion Names (Optional)', 'সাথীদের নাম (ঐচ্ছিক)')}
+                </span>
+                <input
+                  type="text"
+                  value={companionNamesInput}
+                  onChange={(e) => setCompanionNamesInput(e.target.value)}
+                  placeholder={t('e.g. Wife, Son, Rakib', 'যেমন: স্ত্রী, ছেলে, রাকিব')}
+                  className="w-full min-h-[44px] px-3.5 py-2 rounded-lg border border-light-outline-variant focus:border-light-primary focus:ring-1 focus:ring-light-primary outline-none text-[14px]"
+                />
+              </label>
+
+              {/* Recalculate existing shared expenses */}
+              {expenses.length > 0 && (
+                <label className="flex items-start gap-2.5 text-[13px] text-light-on-surface-variant cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={recalcExisting}
+                    onChange={(e) => setRecalcExisting(e.target.checked)}
+                    className="mt-0.5 rounded border-light-outline-variant text-light-primary focus:ring-light-primary"
+                  />
+                  <span>
+                    {t(
+                      'Automatically recalculate existing shared expenses with the new headcount',
+                      'আগের শেয়ার্ড খরচগুলো নতুন জনসংখ্যা অনুযায়ী স্বয়ংক্রিয়ভাবে রিক্যালকুলেট করুন'
+                    )}
+                  </span>
+                </label>
+              )}
+
+              <div className="flex justify-end gap-2 pt-3 border-t border-light-outline-variant/40">
+                <button
+                  type="button"
+                  onClick={() => setEditingMember(null)}
+                  className="px-4 py-2 min-h-[44px] rounded-lg border border-light-outline-variant text-[14px] font-semibold text-light-on-surface hover:bg-light-surface-container-low cursor-pointer"
+                >
+                  {t('Cancel', 'বাতিল')}
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingCompanions}
+                  className="inline-flex items-center gap-1.5 px-5 py-2 min-h-[44px] rounded-lg bg-light-primary text-light-on-primary hover:bg-light-primary-container disabled:opacity-60 text-[14px] font-semibold cursor-pointer"
+                >
+                  <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
+                    check
+                  </span>
+                  {savingCompanions
+                    ? t('Saving...', 'সেভ হচ্ছে...')
+                    : t('Save Changes', 'সেভ করুন')}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
 
       {/* Sticky Mobile Bottom Nav */}
       <nav

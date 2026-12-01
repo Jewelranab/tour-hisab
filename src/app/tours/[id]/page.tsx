@@ -62,7 +62,7 @@ export default async function TourDetailPage({
     await Promise.all([
       supabase
         .from('tour_members')
-        .select('id, tour_id, user_id, role, joined_at, profile:profiles(*)')
+        .select('id, tour_id, user_id, role, party_size, companion_names, joined_at, profile:profiles(*)')
         .eq('tour_id', tourId)
         .order('joined_at', { ascending: true }),
       supabase
@@ -92,6 +92,8 @@ export default async function TourDetailPage({
         tour_id: row.tour_id,
         user_id: row.user_id,
         role: row.role as 'admin' | 'member',
+        party_size: Math.max(1, Number(row.party_size) || 1),
+        companion_names: row.companion_names ?? null,
         joined_at: row.joined_at,
         profile: prof as Profile,
       }

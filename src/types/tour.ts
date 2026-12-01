@@ -37,6 +37,8 @@ export interface TourMember {
   tour_id: string
   user_id: string
   role: MemberRole
+  party_size: number
+  companion_names: string | null
   joined_at: string
   profile: Profile
 }
@@ -94,6 +96,8 @@ export interface MemberBalance {
   userId: string
   profile: Profile
   role: MemberRole
+  partySize: number
+  companionNames: string | null
   totalDeposited: number
   totalPersonalPaid: number
   totalFundSpentBy: number
@@ -129,6 +133,7 @@ export interface TourSummary {
   totalPersonalSpent: number
   remainingFundBeforeSettlements: number
   remainingFundCash: number
+  totalHeadcount: number
   perPersonAverage: number
   memberBalances: MemberBalance[]
   suggestedTransfers: SettlementSuggestion[]

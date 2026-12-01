@@ -25,7 +25,7 @@ export default async function HomePage() {
     const [membersRes, expensesRes, depositsRes] = await Promise.all([
       supabase
         .from('tour_members')
-        .select('tour_id, user_id, role')
+        .select('tour_id, user_id, role, party_size')
         .in('tour_id', tourIds),
       supabase
         .from('expenses')
@@ -38,7 +38,8 @@ export default async function HomePage() {
     ])
 
     for (const m of membersRes.data ?? []) {
-      memberCounts.set(m.tour_id, (memberCounts.get(m.tour_id) ?? 0) + 1)
+      const size = Math.max(1, Number(m.party_size) || 1)
+      memberCounts.set(m.tour_id, (memberCounts.get(m.tour_id) ?? 0) + size)
       if (m.user_id === userId) {
         myRoles.set(m.tour_id, m.role as 'admin' | 'member')
       }

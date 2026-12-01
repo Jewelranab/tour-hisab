@@ -16,6 +16,11 @@ function round2(value: number): number {
   return Math.round(value * 100) / 100
 }
 
+export function getMemberPartySize(member: { party_size?: number | null }): number {
+  const n = Number(member.party_size)
+  return Number.isFinite(n) && n >= 1 ? Math.floor(n) : 1
+}
+
 export function calculateTourSummary(
   members: TourMember[],
   deposits: Deposit[],
@@ -23,12 +28,17 @@ export function calculateTourSummary(
   settlements: Settlement[]
 ): TourSummary {
   const balanceMap = new Map<string, MemberBalance>()
+  let totalHeadcount = 0
 
   for (const m of members) {
+    const partySize = getMemberPartySize(m)
+    totalHeadcount += partySize
     balanceMap.set(m.user_id, {
       userId: m.user_id,
       profile: m.profile,
       role: m.role,
+      partySize,
+      companionNames: m.companion_names ?? null,
       totalDeposited: 0,
       totalPersonalPaid: 0,
       totalFundSpentBy: 0,
@@ -83,11 +93,9 @@ export function calculateTourSummary(
           memberEntry.totalShare += shareAmt
         }
       }
-    } else if (members.length > 0) {
-      // Fallback if an expense has no explicit split rows
-      const equalShare = amt / members.length
+    } else if (totalHeadcount > 0) {
       for (const entry of balanceMap.values()) {
-        entry.totalShare += equalShare
+        entry.totalShare += (amt * entry.partySize) / totalHeadcount
       }
     }
   }
@@ -133,14 +141,8 @@ export function calculateTourSummary(
     memberBalances.push(entry)
   }
 
-  // Sort: Creditors (highest positive) first, then settled, then debtors
   memberBalances.sort((a, b) => b.currentBalance - a.currentBalance)
 
-  // Build minimum-transfer settlement suggestions
-  // Positive balance => creditor (should RECEIVE money)
-  // Negative balance => debtor (should PAY money)
-  // Positive remainingFundCash => Tour Fund holds cash and should PAY OUT to creditors
-  // Negative remainingFundCash => Tour Fund has deficit (rare) and should RECEIVE
   type Node = {
     type: 'member' | 'fund'
     id: string | null
@@ -155,14 +157,14 @@ export function calculateTourSummary(
     payers.push({
       type: 'fund',
       id: null,
-      name: 'ট্যুর ফান্ড (অবশিষ্ট ক্যাশ)',
+      name: 'Tour Fund (Remaining Cash)',
       amount: remainingFundCash,
     })
   } else if (remainingFundCash < -EPSILON) {
     receivers.push({
       type: 'fund',
       id: null,
-      name: 'ট্যুর ফান্ড ঘাটতি',
+      name: 'Tour Fund Deficit',
       amount: Math.abs(remainingFundCash),
     })
   }
@@ -185,7 +187,6 @@ export function calculateTourSummary(
     }
   }
 
-  // Prioritize Tour Fund payouts first, then largest debtors/creditors
   payers.sort((a, b) => {
     if (a.type === 'fund' && b.type !== 'fund') return -1
     if (b.type === 'fund' && a.type !== 'fund') return 1
@@ -242,8 +243,9 @@ export function calculateTourSummary(
     totalPersonalSpent: round2(totalPersonalSpent),
     remainingFundBeforeSettlements,
     remainingFundCash,
+    totalHeadcount,
     perPersonAverage:
-      members.length > 0 ? round2(totalExpense / members.length) : 0,
+      totalHeadcount > 0 ? round2(totalExpense / totalHeadcount) : 0,
     memberBalances,
     suggestedTransfers,
     categoryBreakdown,
@@ -251,21 +253,51 @@ export function calculateTourSummary(
   }
 }
 
+export function buildWeightedSplits(
+  amount: number,
+  participants: Array<{ member_id: string; weight: number }>
+): Array<{ member_id: string; share_amount: number }> {
+  const valid = participants
+    .map((p) => ({
+      member_id: p.member_id,
+      weight: Math.max(1, Math.floor(Number(p.weight) || 1)),
+    }))
+  if (valid.length === 0) return []
+
+  const totalWeight = valid.reduce((sum, p) => sum + p.weight, 0)
+  const totalPaisa = Math.round(amount * 100)
+
+  const raw = valid.map((p) => {
+    const exact = (totalPaisa * p.weight) / totalWeight
+    const floorVal = Math.floor(exact)
+    return {
+      member_id: p.member_id,
+      paisa: floorVal,
+      remainder: exact - floorVal,
+    }
+  })
+
+  let leftover = totalPaisa - raw.reduce((s, r) => s + r.paisa, 0)
+  const order = raw
+    .map((r, idx) => ({ idx, remainder: r.remainder }))
+    .sort((a, b) => b.remainder - a.remainder)
+
+  for (let k = 0; k < leftover && k < order.length; k++) {
+    raw[order[k].idx].paisa += 1
+  }
+
+  return raw.map((r) => ({
+    member_id: r.member_id,
+    share_amount: r.paisa / 100,
+  }))
+}
+
 export function buildEqualSplits(
   amount: number,
   memberIds: string[]
 ): Array<{ member_id: string; share_amount: number }> {
-  if (memberIds.length === 0) return []
-  const totalPaisa = Math.round(amount * 100)
-  const basePaisa = Math.floor(totalPaisa / memberIds.length)
-  let remainder = totalPaisa - basePaisa * memberIds.length
-
-  return memberIds.map((member_id) => {
-    const extra = remainder > 0 ? 1 : 0
-    if (remainder > 0) remainder -= 1
-    return {
-      member_id,
-      share_amount: (basePaisa + extra) / 100,
-    }
-  })
+  return buildWeightedSplits(
+    amount,
+    memberIds.map((member_id) => ({ member_id, weight: 1 }))
+  )
 }

@@ -9,7 +9,7 @@ import {
   toLocalDateTimeInputValue,
 } from '@/lib/format'
 import { useLanguage } from '@/lib/i18n'
-import { buildEqualSplits } from '@/lib/settlement'
+import { buildWeightedSplits, getMemberPartySize } from '@/lib/settlement'
 import type {
   ExpenseCategory,
   SplitType,
@@ -70,6 +70,19 @@ export function TourEntryView({
   const numericAmount = Number(amount) || 0
   const isFundExpense = entryType === 'expense' && payerSelect === '__FUND__'
 
+  const totalHeadcount = useMemo(
+    () => members.reduce((sum, m) => sum + getMemberPartySize(m), 0),
+    [members]
+  )
+
+  const selectedHeadcount = useMemo(
+    () =>
+      members
+        .filter((m) => selectedMemberIds.includes(m.user_id))
+        .reduce((sum, m) => sum + getMemberPartySize(m), 0),
+    [members, selectedMemberIds]
+  )
+
   const customTotal = useMemo(() => {
     return members.reduce((sum, m) => sum + (Number(customShares[m.user_id]) || 0), 0)
   }, [customShares, members])
@@ -88,35 +101,37 @@ export function TourEntryView({
       (b) => b.userId === targetMemberId
     )
     const targetName = existingMember?.profile.full_name ?? t('Member', 'সদস্য')
+    const targetPartySize = existingMember?.partySize ?? 1
     const currentBal = existingMember?.currentBalance ?? 0
 
     if (entryType === 'deposit') {
       return {
         targetName,
+        targetPartySize,
         newMemberBalance: Math.round((currentBal + numericAmount) * 100) / 100,
         perPersonDelta: 0,
         newTotalExpense: summary.totalExpense,
         newFundTotal: Math.round((summary.totalFundDeposited + numericAmount) * 100) / 100,
         newFundCash: Math.round((summary.remainingFundCash + numericAmount) * 100) / 100,
-        splitCount: members.length,
+        activeHeadcount: totalHeadcount,
       }
     }
 
-    const splitCount =
+    const activeHeadcount =
       splitType === 'equal_all'
-        ? members.length
+        ? Math.max(totalHeadcount, 1)
         : splitType === 'selected'
-          ? Math.max(selectedMemberIds.length, 1)
-          : members.filter((m) => (Number(customShares[m.user_id]) || 0) > 0).length ||
-            members.length
+          ? Math.max(selectedHeadcount, 1)
+          : Math.max(totalHeadcount, 1)
 
     let targetShareDelta = 0
-    if (splitType === 'equal_all' && members.length > 0) {
-      targetShareDelta = numericAmount / members.length
+    if (splitType === 'equal_all' && totalHeadcount > 0) {
+      targetShareDelta = (numericAmount * targetPartySize) / totalHeadcount
     } else if (splitType === 'selected') {
-      targetShareDelta = selectedMemberIds.includes(targetMemberId)
-        ? numericAmount / Math.max(selectedMemberIds.length, 1)
-        : 0
+      targetShareDelta =
+        selectedMemberIds.includes(targetMemberId) && selectedHeadcount > 0
+          ? (numericAmount * targetPartySize) / selectedHeadcount
+          : 0
     } else {
       targetShareDelta = Number(customShares[targetMemberId]) || 0
     }
@@ -126,15 +141,18 @@ export function TourEntryView({
 
     return {
       targetName,
+      targetPartySize,
       newMemberBalance: Math.round(newMemberBalance * 100) / 100,
       perPersonDelta:
-        splitCount > 0 ? Math.round((numericAmount / splitCount) * 100) / 100 : 0,
+        activeHeadcount > 0
+          ? Math.round((numericAmount / activeHeadcount) * 100) / 100
+          : 0,
       newTotalExpense: Math.round((summary.totalExpense + numericAmount) * 100) / 100,
       newFundTotal: summary.totalFundDeposited,
       newFundCash: isFundExpense
         ? Math.round((summary.remainingFundCash - numericAmount) * 100) / 100
         : summary.remainingFundCash,
-      splitCount,
+      activeHeadcount,
     }
   }, [
     entryType,
@@ -145,7 +163,8 @@ export function TourEntryView({
     summary,
     numericAmount,
     splitType,
-    members,
+    totalHeadcount,
+    selectedHeadcount,
     selectedMemberIds,
     customShares,
     t,
@@ -159,11 +178,14 @@ export function TourEntryView({
     )
   }
 
-  function fillCustomEqually() {
+  function fillCustomProportionally() {
     if (numericAmount <= 0 || members.length === 0) return
-    const splits = buildEqualSplits(
+    const splits = buildWeightedSplits(
       numericAmount,
-      members.map((m) => m.user_id)
+      members.map((m) => ({
+        member_id: m.user_id,
+        weight: getMemberPartySize(m),
+      }))
     )
     const next: Record<string, string> = {}
     for (const s of splits) next[s.member_id] = String(s.share_amount)
@@ -223,16 +245,27 @@ export function TourEntryView({
 
     let splitsToInsert: Array<{ member_id: string; share_amount: number }> = []
     if (splitType === 'equal_all') {
-      splitsToInsert = buildEqualSplits(
+      splitsToInsert = buildWeightedSplits(
         numericAmount,
-        members.map((m) => m.user_id)
+        members.map((m) => ({
+          member_id: m.user_id,
+          weight: getMemberPartySize(m),
+        }))
       )
     } else if (splitType === 'selected') {
       if (selectedMemberIds.length === 0) {
         setError(t('Select at least 1 member.', 'কমপক্ষে ১ জন সদস্য নির্বাচন করুন।'))
         return
       }
-      splitsToInsert = buildEqualSplits(numericAmount, selectedMemberIds)
+      splitsToInsert = buildWeightedSplits(
+        numericAmount,
+        members
+          .filter((m) => selectedMemberIds.includes(m.user_id))
+          .map((m) => ({
+            member_id: m.user_id,
+            weight: getMemberPartySize(m),
+          }))
+      )
     } else {
       if (Math.abs(customDiff) > 0.5) {
         setError(
@@ -319,11 +352,20 @@ export function TourEntryView({
     }
   }
 
+  const formatMemberOption = (m: TourMember) => {
+    const size = getMemberPartySize(m)
+    const selfTag = m.user_id === currentUserId ? t(' (You)', ' (আপনি)') : ''
+    const sizeTag =
+      size > 1
+        ? ` • ${formatNumber(size, lang)} ${t('people', 'জন')}`
+        : ''
+    return `${m.profile.full_name}${selfTag}${sizeTag}`
+  }
+
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-8 items-start">
       {/* Left Form Card (7 cols) */}
       <section className="lg:col-span-7 bg-light-surface-container-lowest border border-light-outline-variant/60 rounded-xl p-5 sm:p-6 lg:p-8 flex flex-col gap-6">
-        {/* Entry Type Segmented Switch */}
         <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-light-surface-container-low">
           <button
             type="button"
@@ -372,7 +414,7 @@ export function TourEntryView({
         )}
 
         <form onSubmit={handleSubmit} className="flex flex-col gap-5">
-          {/* Amount Field */}
+          {/* Amount */}
           <label className="flex flex-col gap-1">
             <span className="text-[12px] font-semibold text-light-on-surface">
               {t('Amount (BDT) *', 'টাকার পরিমাণ (BDT) *')}
@@ -426,8 +468,8 @@ export function TourEntryView({
                 value={note}
                 onChange={(e) => setNote(e.target.value)}
                 placeholder={t(
-                  'e.g. 1st installment via bKash / Cash',
-                  'যেমন: প্রথম কিস্তি বিকাশে / ক্যাশ জমা'
+                  'e.g. Group deposit for family via bKash',
+                  'যেমন: পরিবারের সবার প্রথম কিস্তি বিকাশে জমা'
                 )}
                 className="w-full min-h-[44px] px-4 py-2 rounded-lg bg-light-surface-container-lowest border border-light-outline-variant text-light-on-surface placeholder:text-light-outline focus:border-light-primary focus:ring-1 focus:ring-light-primary outline-none text-[14px]"
               />
@@ -452,8 +494,7 @@ export function TourEntryView({
                   </option>
                   {members.map((m) => (
                     <option key={m.user_id} value={m.user_id}>
-                      {m.profile.full_name}
-                      {m.user_id === currentUserId ? t(' (You)', ' (আপনি)') : ''}
+                      {formatMemberOption(m)}
                     </option>
                   ))}
                 </select>
@@ -461,7 +502,7 @@ export function TourEntryView({
             ) : (
               <label className="flex flex-col gap-1">
                 <span className="text-[12px] font-semibold text-light-on-surface">
-                  {t('Deposited By', 'কে টাকা জমা দিয়েছে')}
+                  {t('Deposited By (Account / Group)', 'কে টাকা জমা দিয়েছে (মেম্বার ও সাথী)')}
                 </span>
                 <select
                   value={depositMemberId}
@@ -470,8 +511,7 @@ export function TourEntryView({
                 >
                   {members.map((m) => (
                     <option key={m.user_id} value={m.user_id}>
-                      {m.profile.full_name}
-                      {m.user_id === currentUserId ? t(' (You)', ' (আপনি)') : ''}
+                      {formatMemberOption(m)}
                     </option>
                   ))}
                 </select>
@@ -492,7 +532,6 @@ export function TourEntryView({
             </label>
           </div>
 
-          {/* Expense-Only Options */}
           {entryType === 'expense' && (
             <>
               <div className="flex flex-col gap-2">
@@ -525,12 +564,12 @@ export function TourEntryView({
               <div className="rounded-xl bg-light-surface-container-low border border-light-outline-variant/50 p-4 flex flex-col gap-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-[12px] font-semibold text-light-on-surface">
-                    {t('Split Among', 'খরচ ভাগের ধরন')}
+                    {t('Split Per Person', 'খরচ ভাগের ধরন')}
                   </span>
                   <div className="inline-flex gap-1 bg-light-surface-container-lowest p-0.5 rounded-lg border border-light-outline-variant/50">
                     {(
                       [
-                        { id: 'equal_all', en: 'Equal (All)', bn: 'সবার সমান' },
+                        { id: 'equal_all', en: 'All (By Headcount)', bn: 'সবার (জনপ্রতি)' },
                         { id: 'selected', en: 'Selected', bn: 'নির্বাচিত' },
                         { id: 'custom', en: 'Custom', bn: 'কাস্টম' },
                       ] as const
@@ -551,10 +590,20 @@ export function TourEntryView({
                   </div>
                 </div>
 
+                {splitType === 'equal_all' && (
+                  <p className="text-[12px] text-light-on-surface-variant">
+                    {t(
+                      `Divided across ${formatNumber(totalHeadcount, lang)} total people (including each member's companions).`,
+                      `মোট ${formatNumber(totalHeadcount, lang)} জন সদস্যের (সাথীসহ) মাঝে জনপ্রতি সমানভাবে ভাগ হবে।`
+                    )}
+                  </p>
+                )}
+
                 {splitType === 'selected' && (
                   <div className="flex flex-wrap gap-1.5">
                     {members.map((m) => {
                       const active = selectedMemberIds.includes(m.user_id)
+                      const size = getMemberPartySize(m)
                       return (
                         <button
                           key={m.user_id}
@@ -571,7 +620,12 @@ export function TourEntryView({
                               check
                             </span>
                           )}
-                          {m.profile.full_name}
+                          <span>{m.profile.full_name}</span>
+                          {size > 1 && (
+                            <span className="opacity-80">
+                              ({formatNumber(size, lang)})
+                            </span>
+                          )}
                         </button>
                       )
                     })}
@@ -595,37 +649,41 @@ export function TourEntryView({
                       </span>
                       <button
                         type="button"
-                        onClick={fillCustomEqually}
+                        onClick={fillCustomProportionally}
                         className="font-semibold text-light-primary hover:underline cursor-pointer"
                       >
-                        {t('Split equally', 'সমান ভাগ বসিয়ে দিন')}
+                        {t('Fill by headcount', 'জনসংখ্যা অনুযায়ী বসিয়ে দিন')}
                       </button>
                     </div>
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                      {members.map((m) => (
-                        <div
-                          key={m.user_id}
-                          className="flex items-center justify-between gap-2 bg-light-surface-container-lowest rounded-lg px-3 py-1.5 border border-light-outline-variant/60"
-                        >
-                          <span className="text-[12px] text-light-on-surface truncate">
-                            {m.profile.full_name}
-                          </span>
-                          <input
-                            type="number"
-                            min="0"
-                            step="any"
-                            placeholder="0"
-                            value={customShares[m.user_id] ?? ''}
-                            onChange={(e) =>
-                              setCustomShares((prev) => ({
-                                ...prev,
-                                [m.user_id]: e.target.value,
-                              }))
-                            }
-                            className="w-24 px-2 py-1 rounded border border-light-outline-variant text-right text-[13px] font-semibold tabular-nums outline-none focus:border-light-primary"
-                          />
-                        </div>
-                      ))}
+                      {members.map((m) => {
+                        const size = getMemberPartySize(m)
+                        return (
+                          <div
+                            key={m.user_id}
+                            className="flex items-center justify-between gap-2 bg-light-surface-container-lowest rounded-lg px-3 py-1.5 border border-light-outline-variant/60"
+                          >
+                            <span className="text-[12px] text-light-on-surface truncate">
+                              {m.profile.full_name}
+                              {size > 1 ? ` (${formatNumber(size, lang)})` : ''}
+                            </span>
+                            <input
+                              type="number"
+                              min="0"
+                              step="any"
+                              placeholder="0"
+                              value={customShares[m.user_id] ?? ''}
+                              onChange={(e) =>
+                                setCustomShares((prev) => ({
+                                  ...prev,
+                                  [m.user_id]: e.target.value,
+                                }))
+                              }
+                              className="w-24 px-2 py-1 rounded border border-light-outline-variant text-right text-[13px] font-semibold tabular-nums outline-none focus:border-light-primary"
+                            />
+                          </div>
+                        )
+                      })}
                     </div>
                   </div>
                 )}
@@ -689,9 +747,9 @@ export function TourEntryView({
               {entryType === 'deposit'
                 ? t('Tour Fund Deposit', 'ট্যুর ফান্ড জমা')
                 : splitType === 'equal_all'
-                  ? `${t('Equal split', 'সমান ভাগ')} (${formatNumber(members.length, lang)})`
+                  ? `${formatNumber(totalHeadcount, lang)} ${t('people', 'জন')}`
                   : splitType === 'selected'
-                    ? `${t('Selected', 'নির্বাচিত')} (${formatNumber(selectedMemberIds.length, lang)})`
+                    ? `${formatNumber(selectedHeadcount, lang)} ${t('people', 'জন')}`
                     : t('Custom split', 'কাস্টম ভাগ')}
             </span>
           </header>
@@ -768,14 +826,14 @@ export function TourEntryView({
             >
               <span className="text-[12px] font-semibold truncate">
                 {lang === 'bn'
-                  ? `${preview.targetName}-এর নতুন ${
+                  ? `${preview.targetName}${preview.targetPartySize > 1 ? ` (${formatNumber(preview.targetPartySize, lang)} জন)` : ''}-এর নতুন ${
                       preview.newMemberBalance >= 0.5
                         ? 'পাওনা'
                         : preview.newMemberBalance <= -0.5
                           ? 'বাকি'
                           : 'অবস্থা'
                     }`
-                  : `${preview.targetName}'s new ${
+                  : `${preview.targetName}${preview.targetPartySize > 1 ? ` (${preview.targetPartySize})` : ''}'s new ${
                       preview.newMemberBalance >= 0.5
                         ? 'receivable'
                         : preview.newMemberBalance <= -0.5
